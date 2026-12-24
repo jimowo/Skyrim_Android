@@ -25,6 +25,13 @@ IfaceInfo g_ifaces[64];
 std::recursive_mutex g_lock;
 std::unordered_map<void *, uint32_t> g_host_to_guest;
 std::vector<void *> g_objs{nullptr};
+#ifdef RGDS_DMABUF
+// Mirror hot entries outside the resizable vector. Writers still own g_lock.
+static void *published[65536];
+static void publish(uint32_t id, void *p) {
+    if (id < 65536) __atomic_store_n(&published[id], p, __ATOMIC_RELEASE);
+}
+#endif
 std::vector<uint32_t> g_free_ids;
 }
 
@@ -42,6 +49,10 @@ void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
 void *com_host(uint32_t g) {
     if (!g) return nullptr;
     uint32_t id = M32(g + 4);
+#ifdef RGDS_DMABUF
+    if (id < 65536)
+        if (auto p = __atomic_load_n(&published[id], __ATOMIC_ACQUIRE)) return p;
+#endif
     std::lock_guard<std::recursive_mutex> l(g_lock);
     if (id >= g_objs.size()) rt_fatal("bad guest COM object %08x", g);
     return g_objs[id];
@@ -56,6 +67,9 @@ uint32_t com_wrap(void *host, int iface) {
     // object of another type, the stale mapping must not be returned.
     if (it != g_host_to_guest.end()) {
         if ((int)M32(it->second + 8) == iface) return it->second;
+#ifdef RGDS_DMABUF
+        publish(M32(it->second + 4), nullptr);
+#endif
         g_objs[M32(it->second + 4)] = nullptr;
         g_free_ids.push_back(M32(it->second + 4));
         M32(it->second) = 0xDEAD0000u;
@@ -70,6 +84,9 @@ uint32_t com_wrap(void *host, int iface) {
     M32(g + 8) = (uint32_t)iface;
     M32(g + 12) = 0;
     g_host_to_guest[host] = g;
+#ifdef RGDS_DMABUF
+    publish(id, host);
+#endif
     return g;
 }
 
@@ -77,6 +94,9 @@ static void com_forget(uint32_t g) {
     std::lock_guard<std::recursive_mutex> l(g_lock);
     uint32_t id = M32(g + 4);
     void *h = g_objs[id];
+#ifdef RGDS_DMABUF
+    publish(id, nullptr);
+#endif
     shadow_forget(h);
     bc_forget(h);
     g_host_to_guest.erase(h);
@@ -148,6 +168,11 @@ static void pp_from_guest(uint32_t g, D3DPRESENT_PARAMETERS *pp) {
     pp->BackBufferCount = M32(g + 12);
     pp->MultiSampleType = (D3DMULTISAMPLE_TYPE)M32(g + 16);
     pp->MultiSampleQuality = M32(g + 20);
+#ifdef RGDS_DMABUF
+    pp->MultiSampleType = D3DMULTISAMPLE_NONE;
+    pp->MultiSampleQuality = 0;
+    pp->BackBufferCount = 1;
+#endif
     pp->SwapEffect = (D3DSWAPEFFECT)M32(g + 24);
     pp->hDeviceWindow = (HWND)platform_window();
     pp->Windowed = TRUE; // the platform layer owns the (fullscreen) window
@@ -434,7 +459,33 @@ static void bisect_present(void) {
     g_bisect = g_frame >= g_bisect_from && g_frame < g_bisect_from + 160;
 }
 
+#ifdef RGDS_DMABUF
+namespace {
+const bool trace_uploads = getenv("RGDS_UPLOADS") != nullptr;
+struct UploadStats {
+    uint64_t bytes, ticks;
+    uint64_t read_bytes, read_ticks;
+    uint32_t calls, largest, flags, offset, pc;
+};
+thread_local UploadStats uploads;
+void report_uploads() {
+    static thread_local unsigned frames;
+    if (++frames < 60) return;
+    auto &s = uploads;
+    fprintf(stderr, "Uploads per frame: %.1f KiB %.2f ms %.1f calls max=%u flags=%x off=%u pc=%08x\n",
+        s.bytes / (1024.0 * frames), 1000.0 * s.ticks / SDL_GetPerformanceFrequency() / frames,
+        double(s.calls) / frames, s.largest, s.flags, s.offset, s.pc);
+    fprintf(stderr, "Initial buffer reads per frame: %.1f KiB %.2f ms\n",
+        s.read_bytes / (1024.0 * frames), 1000.0 * s.read_ticks / SDL_GetPerformanceFrequency() / frames);
+    s = {};
+    frames = 0;
+}
+}
+#endif
 void B_IDirect3DDevice9_Present(CPU *c) {
+#ifdef RGDS_DMABUF
+    if (trace_uploads) report_uploads();
+#endif
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     if (g_trace_from < 0) {
         const char *e = getenv("LB_D3DTRACE");
@@ -567,7 +618,19 @@ bool shadow_end(void *obj, uint32_t sub) {
         v.erase(v.begin() + k);
         if (v.empty()) g_shadows.erase(it);
     }
-    if (!(s.flags & D3DLOCK_READONLY)) memcpy(s.host, MEM + s.guest, s.size);
+    if (!(s.flags & D3DLOCK_READONLY)) {
+#ifdef RGDS_DMABUF
+        uint64_t start = trace_uploads ? SDL_GetPerformanceCounter() : 0;
+#endif
+        memcpy(s.host, MEM + s.guest, s.size);
+#ifdef RGDS_DMABUF
+        if (trace_uploads) {
+            uploads.ticks += SDL_GetPerformanceCounter() - start;
+            uploads.bytes += s.size;
+            uploads.calls++;
+        }
+#endif
+    }
     if (!s.persist) gfree(s.guest);
     return true;
 }
@@ -587,7 +650,18 @@ uint32_t buffer_shadow(void *obj, uint32_t total, uint32_t off, void *hostbits, 
         if (!g) rt_fatal("out of guest memory for a %u byte buffer", total);
         memset(MEM + g, 0, total);
         // the first lock sees what the buffer holds (zero for a new buffer)
-        if (!(flags & D3DLOCK_DISCARD)) memcpy(MEM + g + off, hostbits, size);
+        if (!(flags & D3DLOCK_DISCARD)) {
+#ifdef RGDS_DMABUF
+            uint64_t start = trace_uploads ? SDL_GetPerformanceCounter() : 0;
+#endif
+            memcpy(MEM + g + off, hostbits, size);
+#ifdef RGDS_DMABUF
+            if (trace_uploads) {
+                uploads.read_ticks += SDL_GetPerformanceCounter() - start;
+                uploads.read_bytes += size;
+            }
+#endif
+        }
         it = g_bufmirror.insert_or_assign(obj, std::make_pair(g, total)).first;
     }
     uint32_t g = it->second.first + off;
@@ -812,6 +886,14 @@ static void buffer_lock(CPU *c) {
     HRESULT hr = b->Lock(off, size, &p, flags);
     if (FAILED(hr) || !p) { M32(ARG(3)) = 0; RET(hr, 5); }
     M32(ARG(3)) = buffer_shadow(b, desc.Size, off, p, size, flags);
+#ifdef RGDS_DMABUF
+    if (trace_uploads && size > uploads.largest) {
+        uploads.largest = size;
+        uploads.flags = flags;
+        uploads.offset = off;
+        uploads.pc = M32(c->r[4]);
+    }
+#endif
     RET(hr, 5);
 }
 

@@ -16,6 +16,9 @@
 
 #define PROF_N (1u << 20)
 static uintptr_t *g_samp;
+#if defined(RGDS_DMABUF) && defined(__aarch64__)
+static uintptr_t *g_links;
+#endif
 static volatile uint32_t g_samp_n;
 static uint32_t g_samp_done;
 static int g_prof_on;
@@ -31,6 +34,9 @@ static void on_prof(int sig, siginfo_t *si, void *uc_) {
     uintptr_t pc = 0;
 #endif
     uint32_t i = __atomic_fetch_add(&g_samp_n, 1, __ATOMIC_RELAXED);
+#if defined(RGDS_DMABUF) && defined(__aarch64__)
+    if (g_links) g_links[i & (PROF_N - 1)] = uc->uc_mcontext.regs[30];
+#endif
     g_samp[i & (PROF_N - 1)] = pc;
 }
 
@@ -38,15 +44,44 @@ void prof_start(void) {
     extern char g_save_dir[];
     char path[1100];
     snprintf(path, sizeof path, "%s/noprof.txt", g_save_dir);
+#ifdef RGDS_DMABUF
+    const char *mode = getenv("RGDS_PROFILE");
+    int main_only = mode && !strcmp(mode, "main");
+    if (!main_only && access(path, F_OK) == 0) return;
+#else
     if (access(path, F_OK) == 0) return;
+#endif
     g_samp = calloc(PROF_N, sizeof *g_samp);
     if (!g_samp) return;
+#if defined(RGDS_DMABUF) && defined(__aarch64__)
+    if (main_only) g_links = calloc(PROF_N, sizeof *g_links);
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_prof;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGPROF, &sa, NULL);
+#ifdef RGDS_DMABUF
+    if (main_only) {
+        // prof_start runs on the initial game thread. Charge only its CPU
+        // time and deliver the sample to that same thread, excluding workers.
+        static timer_t timer;
+        struct sigevent event = {0};
+        event.sigev_notify = SIGEV_THREAD_ID;
+        event.sigev_signo = SIGPROF;
+        event._sigev_un._tid = getpid();
+        struct itimerspec period = {{0, 1000000}, {0, 1000000}};
+        if (timer_create(CLOCK_THREAD_CPUTIME_ID, &event, &timer) ||
+            timer_settime(timer, 0, &period, NULL)) {
+            perror("main thread profiler");
+            return;
+        }
+        g_prof_on = 1;
+        LOG("profiler on (main thread CPU only)");
+        return;
+    }
+#endif
     struct itimerval it = {{0, 1000}, {0, 1000}};
     setitimer(ITIMER_PROF, &it, NULL);
     g_prof_on = 1;
@@ -71,6 +106,9 @@ void prof_report(void) {
     enum { NB = 8192 };
     Bin *bins = calloc(NB, sizeof *bins);
     if (!bins) return;
+#if defined(RGDS_DMABUF) && defined(__aarch64__)
+    Bin copies[64] = {0};
+#endif
     for (uint32_t k = start; k != end; k++) {
         uintptr_t pc = g_samp[k & (PROF_N - 1)];
         Dl_info di;
@@ -82,6 +120,20 @@ void prof_report(void) {
             key = di.dli_saddr ? (uintptr_t)di.dli_saddr : (pc & ~(uintptr_t)0xFF);
             name = di.dli_sname ? di.dli_sname : di.dli_fname ? di.dli_fname : "?";
             base = di.dli_sname ? 0 : (uintptr_t)di.dli_fbase;
+#if defined(RGDS_DMABUF) && defined(__aarch64__)
+            // Attribute leaf memcpy samples to their return addresses. Resolve
+            // only the most frequent sites after sampling, outside the signal.
+            if (g_links && !strcmp(name, "memcpy")) {
+                uintptr_t lr = g_links[k & (PROF_N - 1)];
+                for (unsigned i = 0; i < 64; i++) {
+                    if (!copies[i].n || copies[i].key == lr) {
+                        copies[i].key = lr;
+                        copies[i].n++;
+                        break;
+                    }
+                }
+            }
+#endif
         }
         uint32_t h = (uint32_t)((key >> 2) * 2654435761u) % NB;
         for (uint32_t probe = 0; probe < NB; probe++, h = (h + 1) % NB) {
@@ -100,6 +152,16 @@ void prof_report(void) {
             LOG("  %5.1f%%  %s", 100.0 * bins[i].n / total, b ? b + 1 : bins[i].name);
     }
     free(bins);
+#if defined(RGDS_DMABUF) && defined(__aarch64__)
+    qsort(copies, 64, sizeof *copies, bin_cmp);
+    for (int i = 0; i < 6 && copies[i].n; i++) {
+        Dl_info di;
+        if (dladdr((void *)copies[i].key, &di))
+            LOG("memcpy LR %u %s+0x%lx (%s)", copies[i].n, di.dli_fname,
+                (unsigned long)(copies[i].key - (uintptr_t)di.dli_fbase),
+                di.dli_sname ? di.dli_sname : "?");
+    }
+#endif
 }
 
 /* Per-thread CPU use since the last call, from /proc/self/task: the SIGPROF

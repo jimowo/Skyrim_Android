@@ -1,0 +1,17 @@
+!/game/
+__pycache__/
+/logs/
+/*.zip
+**/gamedata/
+**/bin/
+**/build/
+**/private/
+*.7z
+*.esp
+*.esm
+*.bsa
+*.dds
+*.nif
+*.exe
+*.dll
+*.so

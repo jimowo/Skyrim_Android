@@ -1,0 +1,8 @@
+if(NOT TARGET drm)
+    add_library(drm SHARED IMPORTED)
+    set_target_properties(drm PROPERTIES IMPORTED_LOCATION "${SDK}/sysroot/lib/libdrm.so")
+endif()
+target_compile_definitions(dxvk_d3d9 PRIVATE RGDS_DMABUF)
+target_sources(dxvk_d3d9 PRIVATE "${CMAKE_CURRENT_LIST_DIR}/scanout.c")
+target_include_directories(dxvk_d3d9 PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${SDK}/sysroot/include/libdrm")
+target_link_libraries(dxvk_d3d9 PRIVATE drm)

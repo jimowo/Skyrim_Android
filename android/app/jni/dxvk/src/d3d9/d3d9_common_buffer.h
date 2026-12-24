@@ -1,4 +1,7 @@
 #pragma once
+#ifdef RGDS_DMABUF
+#include <memory>
+#endif
 
 #include "../dxvk/dxvk_device.h"
 
@@ -178,6 +181,14 @@ namespace dxvk {
 
     inline bool DoesStagingBufferUploads() const { return m_uploadUsingStaging; }
 
+#ifdef RGDS_DMABUF
+    // Once all uploads go through temporary slices, the mapping no longer
+    // needs to be GPU-readable. Keep a CPU-cached copy for repeated locks.
+    void CacheUploadMap();
+    void RestoreUploadMap();
+    uint8_t* UploadMap() const { return m_uploadMap.get(); }
+#endif
+
     inline void EnableStagingBufferUploads() {
       if (GetMapMode() != D3D9_COMMON_BUFFER_MAP_MODE_BUFFER)
         return;
@@ -209,6 +220,10 @@ namespace dxvk {
     DWORD                       m_mapFlags;
     bool                        m_wasWrittenByGPU = false;
     bool                        m_uploadUsingStaging = false;
+#ifdef RGDS_DMABUF
+    std::unique_ptr<uint8_t[]>  m_uploadMap;
+    bool                        m_disableUploadMap = false;
+#endif
 
     Rc<DxvkBuffer>              m_buffer;
     Rc<DxvkBuffer>              m_stagingBuffer;

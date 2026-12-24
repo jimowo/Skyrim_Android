@@ -5,6 +5,30 @@
 
 namespace dxvk {
 
+#ifdef RGDS_DMABUF
+  void D3D9CommonBuffer::CacheUploadMap() {
+    static const bool enabled = !std::getenv("RGDS_UNCACHED_UPLOAD");
+    if (!enabled || m_disableUploadMap || m_uploadMap || m_lockCount || m_wasWrittenByGPU
+        || !m_uploadUsingStaging || m_desc.Size > 16u * 1024u * 1024u)
+      return;
+    m_uploadMap.reset(new (std::nothrow) uint8_t[m_desc.Size]);
+    if (m_uploadMap)
+      std::memcpy(m_uploadMap.get(), m_sliceHandle.mapPtr, m_desc.Size);
+    else
+      m_disableUploadMap = true;
+  }
+
+  void D3D9CommonBuffer::RestoreUploadMap() {
+    // ProcessVertices can update a subrange from the GPU. Preserve the
+    // remaining bytes and keep this resource on DXVK's original path.
+    m_disableUploadMap = true;
+    if (m_uploadMap) {
+      std::memcpy(m_sliceHandle.mapPtr, m_uploadMap.get(), m_desc.Size);
+      m_uploadMap.reset();
+    }
+  }
+#endif
+
   D3D9CommonBuffer::D3D9CommonBuffer(
           D3D9DeviceEx*      pDevice,
     const D3D9_BUFFER_DESC*  pDesc) 
@@ -100,6 +124,17 @@ namespace dxvk {
       info.access |= VK_ACCESS_TRANSFER_WRITE_BIT;
 
       memoryFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+#ifdef RGDS_DMABUF
+      // UMA: let full managed updates rename the draw buffer. Keep transfer
+      // destination usage for partial updates and GPU-written resources.
+      static const bool rename = std::getenv("RGDS_RENAME_UPLOAD") != nullptr;
+      if (rename && IsPoolManaged(m_desc.Pool) && m_desc.Size <= 256u * 1024u) {
+        info.stages |= VK_PIPELINE_STAGE_HOST_BIT;
+        info.access |= VK_ACCESS_HOST_WRITE_BIT;
+        memoryFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    |  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      }
+#endif
     }
 
     if (memoryFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT && m_parent->GetOptions()->apitraceMode) {

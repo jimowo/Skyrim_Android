@@ -76,17 +76,55 @@ static pthread_cond_t g_wcond = PTHREAD_COND_INITIALIZER;  /* suspended threads 
  * job system does that ~100k times a second.) All under g_wlock. */
 typedef struct Waiter {
     pthread_cond_t cv;
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+    unsigned wake_slot;
+#endif
     uint32_t n;
     Waitable *const *objs;
     struct Waiter *prev, *next;
 } Waiter;
 static Waiter *g_waiters;
 static __thread Waiter *t_waiter;
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+typedef struct __attribute__((aligned(64))) {
+    unsigned single, poll, job, blocked, retry, backoff;
+    uint64_t job_ns, other_ns;
+} WaitStats;
+static WaitStats wait_stats[GUEST_STACK_SLOTS];
+static __thread WaitStats *t_stats;
+static uint64_t wait_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + t.tv_nsec;
+}
+#define COUNT_WAIT(field) do { if (t_stats) __atomic_fetch_add(&t_stats->field, 1, __ATOMIC_RELAXED); } while (0)
+void rgds_wait_report(void) {
+    for (int i = 0; i < GUEST_STACK_SLOTS; ++i) {
+        WaitStats *s = &wait_stats[i];
+#define TAKE(field) __atomic_exchange_n(&s->field, 0, __ATOMIC_RELAXED)
+        unsigned single = TAKE(single), poll = TAKE(poll), job = TAKE(job);
+        unsigned blocked = TAKE(blocked), retry = TAKE(retry), backoff = TAKE(backoff);
+        uint64_t job_ns = TAKE(job_ns), other_ns = TAKE(other_ns);
+#undef TAKE
+        if (single || blocked || retry || job_ns || other_ns)
+            LOG("WaitStats slot=%d single=%u poll=%u job=%u parks=%u retry=%u backoff=%u job_ms=%.2f other_ms=%.2f",
+                i, single, poll, job, blocked, retry, backoff, job_ns / 1e6, other_ns / 1e6);
+    }
+}
+#else
+#define COUNT_WAIT(field) ((void)0)
+#endif
 
 static void wake_waiters(Waitable *w) {
     for (Waiter *t = g_waiters; t; t = t->next)
         for (uint32_t i = 0; i < t->n; i++)
-            if (t->objs[i] == w) { pthread_cond_signal(&t->cv); break; }
+            if (t->objs[i] == w) {
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+                if (t_stats) t->wake_slot = (unsigned)(t_stats - wait_stats);
+#endif
+                pthread_cond_signal(&t->cv);
+                break;
+            }
 }
 
 static uint32_t cur_tid(void);
@@ -145,6 +183,7 @@ static uint32_t wait_objects(uint32_t n, const uint32_t *hs, int all, uint32_t m
                 }
         }
         if (ms == 0) break;
+        COUNT_WAIT(blocked);
         if (!t_waiter) {
             t_waiter = calloc(1, sizeof *t_waiter);
             pthread_cond_init(&t_waiter->cv, NULL);
@@ -319,6 +358,9 @@ void rt_thread_init(CPU *c) {
     pthread_mutex_unlock(&g_tlock);
     if (slot < 0) rt_fatal("too many guest threads");
     LOG("thread slot %d taken (tid %u)", slot, tid);
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+    t_stats = getenv("RGDS_WAIT_STATS") ? &wait_stats[slot] : NULL;
+#endif
     uint32_t stack_lo = GUEST_STACK_BASE + slot * GUEST_STACK_SIZE;
     uint32_t stack_hi = stack_lo + GUEST_STACK_SIZE - 64;
     uint32_t teb = GUEST_TEB_BASE + slot * 0x2000;
@@ -445,6 +487,11 @@ SHIM(SetProcessAffinityMask) { RET(1, 2); }
  * had), since the game's threads now really run in parallel. */
 static uint32_t guest_cpus(void) {
     long n = sysconf(_SC_NPROCESSORS_CONF);
+#ifdef RGDS_DMABUF
+    const char *limit = getenv("RGDS_GAME_CPUS");
+    if (limit && *limit >= '1' && *limit <= '4' && !limit[1] && n > *limit - '0')
+        n = *limit - '0';
+#endif
     return n < 1 ? 1 : n > 4 ? 4 : (uint32_t)n;
 }
 SHIM(GetProcessAffinityMask) {
@@ -456,6 +503,19 @@ SHIM(GetProcessAffinityMask) {
 SHIM(SetThreadExecutionState) { RET(0x80000000u, 1); }
 SHIM(Sleep) {
     uint32_t ms = ARG(0);
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+    // Classic 1.9.32 lock retry loops count attempts in EBX. After a burst
+    // of yields, let the owner run instead of polling up to 10000 times.
+    uint32_t pc = M32(c->r[4]);
+    if (!ms && (pc == 0x401755 || pc == 0xA4AF31)) {
+        COUNT_WAIT(retry);
+        if (c->r[3] < 16 || (c->r[3] & 7)) { sched_yield(); RET(0, 1); }
+        COUNT_WAIT(backoff);
+        struct timespec pause = {0, 30000};
+        nanosleep(&pause, NULL);
+        RET(0, 1);
+    }
+#endif
     if (ms == 0) sched_yield();
     else usleep(ms * 1000);
     RET(0, 1);
@@ -611,6 +671,30 @@ SHIM(ReleaseSemaphore) {
 }
 SHIM(WaitForSingleObject) {
     uint32_t h = ARG(0);
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+    if (t_stats) {
+        COUNT_WAIT(single);
+        if (!ARG(1)) COUNT_WAIT(poll);
+        uint32_t pc = M32(c->r[4]);
+        int job = pc == 0xA59095;
+        if (job) COUNT_WAIT(job);
+        if (t_stats == wait_stats && t_waiter) t_waiter->wake_slot = GUEST_STACK_SLOTS;
+        int had_waiter = t_waiter != NULL;
+        uint64_t start = wait_now_ns();
+        uint32_t result = wait_objects(1, &h, 0, ARG(1));
+        uint64_t elapsed = wait_now_ns() - start;
+        __atomic_fetch_add(job ? &t_stats->job_ns : &t_stats->other_ns,
+                           elapsed, __ATOMIC_RELAXED);
+        if (t_stats == wait_stats && elapsed >= 2000000) {
+            static __thread unsigned slow;
+            if (!(slow++ & 15))
+                LOG("MainWait pc=%08x handle=%08x timeout=%u result=%u wake_slot=%d ms=%.2f",
+                    pc, h, ARG(1), result, had_waiter && t_waiter->wake_slot < GUEST_STACK_SLOTS
+                        ? (int)t_waiter->wake_slot : -1, elapsed / 1e6);
+        }
+        RET(result, 2);
+    }
+#endif
     RET(wait_objects(1, &h, 0, ARG(1)), 2);
 }
 SHIM(WaitForMultipleObjects) {

@@ -1177,8 +1177,10 @@ namespace dxvk {
     uint32_t pointSize = m_module.opFClamp(m_floatType, pointInfo.defaultValue, pointInfo.min, pointInfo.max);
     m_module.opStore(m_vs.out.POINTSIZE, pointSize);
 
+#ifndef RGDS_DMABUF
     if (m_vsKey.Data.Contents.VertexClipping)
       emitVsClipping(vtx);
+#endif
   }
 
 
@@ -1437,7 +1439,9 @@ namespace dxvk {
     setupRenderStateInfo();
 
     // VS Caps
+#ifndef RGDS_DMABUF
     m_module.enableCapability(spv::CapabilityClipDistance);
+#endif
 
     emitLightTypeDecl();
     emitBaseBufferDecl();

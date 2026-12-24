@@ -541,7 +541,11 @@ namespace dxvk {
     // Max Active Lights
     pCaps->MaxActiveLights           = caps::MaxEnabledLights;
     // Max User Clip Planes
+#ifdef RGDS_DMABUF
+    pCaps->MaxUserClipPlanes         = 0;
+#else
     pCaps->MaxUserClipPlanes         = MaxClipPlanes;
+#endif
     // Max Vertex Blend Matrices
     pCaps->MaxVertexBlendMatrices    = 4;
     // Max Vertex Blend Matrix Index

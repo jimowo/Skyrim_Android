@@ -414,10 +414,13 @@ static void ini_set(IniFile *f, const char *sec, const char *key, const char *va
             f->e[i].val = strdup(val);
             return;
         }
-    int have = 0;
-    for (int i = 0; i < f->n; i++) if (!f->e[i].key && !strcasecmp(f->e[i].sec, sec)) have = 1;
-    if (!have) ini_add(f, sec, NULL, NULL);
-    ini_add(f, sec, key, val);  /* order inside a section does not matter to the game */
+    int pos = 0;
+    for (int i = 0; i < f->n; i++) if (!strcasecmp(f->e[i].sec, sec)) pos = i + 1;
+    if (!pos) { ini_add(f, sec, NULL, NULL); pos = f->n; }
+    ini_add(f, sec, key, val);
+    IniEnt added = f->e[f->n - 1];
+    memmove(f->e + pos + 1, f->e + pos, (f->n - 1 - pos) * sizeof(IniEnt));
+    f->e[pos] = added;
 }
 void skyrim_seed_prefs(int w, int h) {
     const char *prefs = "C:\\Users\\Player\\Documents\\My Games\\Skyrim\\SkyrimPrefs.ini";

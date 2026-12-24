@@ -13,6 +13,9 @@ namespace dxvk {
 
 
   DxvkNameSet DxvkPlatformExts::getInstanceExtensions() {
+#ifdef RGDS_DMABUF
+    return DxvkNameSet();
+#endif
     // No dummy window: Android allows only one SDL window, and SDL >= 2.0.8
     // accepts a null window here.
     uint32_t extensionCount = 0;
@@ -33,7 +36,14 @@ namespace dxvk {
 
   DxvkNameSet DxvkPlatformExts::getDeviceExtensions(
           uint32_t      adapterId) {
+#ifdef RGDS_DMABUF
+    DxvkNameSet external;
+    external.add("VK_KHR_external_memory_fd");
+    external.add("VK_EXT_external_memory_dma_buf");
+    return external;
+#else
     return DxvkNameSet();
+#endif
   }
   
 

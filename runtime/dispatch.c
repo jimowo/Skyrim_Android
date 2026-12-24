@@ -5,6 +5,17 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+static int runtime_tid(void) {
+#if defined(__linux__) && defined(SYS_gettid)
+    return (int)syscall(SYS_gettid);
+#else
+    return (int)gettid();
+#endif
+}
 
 unsigned rt_module_count(unsigned m);
 
@@ -65,17 +76,34 @@ static GuestFn lookup(uint32_t a) {
 /* Watchdog bookkeeping: the last import each thread called, its guest return
  * address and a call counter, so a stall can be located from the log. */
 #define WD_MAX 64
-static struct { const char *name; uint32_t ret; volatile uint32_t calls; uint32_t tid, gtid, esi, ebx, esp; pthread_t th; } g_wd[WD_MAX];
+// Keep frequently updated per-thread counters on separate CPU cache lines.
+static struct __attribute__((aligned(64))) { const char *name; uint32_t ret; volatile uint32_t calls; uint32_t tid, gtid, esi, ebx, esp; pthread_t th; } g_wd[WD_MAX];
 static int g_wd_n;
 static __thread int t_wd = -1;
-
-static void wd_note(CPU *c, const char *name) {
-    if (t_wd < 0) {
-        t_wd = __atomic_fetch_add(&g_wd_n, 1, __ATOMIC_RELAXED);
-        if (t_wd >= WD_MAX) t_wd = WD_MAX - 1;
-        g_wd[t_wd].tid = (uint32_t)gettid();
-        g_wd[t_wd].th = pthread_self();
+#ifdef RGDS_DMABUF
+static int sample_imports;
+static void sample_import(CPU *c, const char *name) {
+    static __thread struct { uint32_t pc, hits; const char *name; } bins[64];
+    static __thread unsigned ticks;
+    uint32_t pc = M32(c->r[4]);
+    unsigned h = (pc ^ (pc >> 8)) & 63;
+    if (!bins[h].hits || bins[h].pc == pc) {
+        bins[h].pc = pc;
+        bins[h].name = name;
+        bins[h].hits++;
+    } else bins[h].hits--;
+    if (++ticks == 2048) {
+        unsigned top = 0;
+        for (unsigned i=1; i<64; i++) if (bins[i].hits>bins[top].hits) top=i;
+        if (bins[top].hits) LOG("import sample tid=%u %s pc=%08x hits=%u/2048",
+            g_wd[t_wd].tid,bins[top].name,bins[top].pc,bins[top].hits);
+        memset(bins,0,sizeof bins);
+        ticks=0;
     }
+}
+#endif
+
+static inline void wd_update(CPU *c, const char *name) {
     g_wd[t_wd].name = name;
     g_wd[t_wd].ret = M32(c->r[4]);
     g_wd[t_wd].esi = c->r[6];
@@ -83,6 +111,19 @@ static void wd_note(CPU *c, const char *name) {
     g_wd[t_wd].esp = c->r[4];
     g_wd[t_wd].gtid = M32(c->fs_base + 0x24);
     g_wd[t_wd].calls++;
+}
+
+static void wd_note(CPU *c, const char *name) {
+    if (t_wd < 0) {
+        t_wd = __atomic_fetch_add(&g_wd_n, 1, __ATOMIC_RELAXED);
+        if (t_wd >= WD_MAX) t_wd = WD_MAX - 1;
+        g_wd[t_wd].tid = (uint32_t)runtime_tid();
+        g_wd[t_wd].th = pthread_self();
+    }
+    wd_update(c, name);
+#ifdef RGDS_DMABUF
+    if (sample_imports && !(g_wd[t_wd].calls % 257)) sample_import(c,name);
+#endif
 }
 
 /* MSVC RTTI class name of a guest object, or "?" */
@@ -106,7 +147,7 @@ static void wd_bt(int sig) {
     void *bt[48];
     int n = backtrace(bt, 48);
     char hdr[64];
-    int l = snprintf(hdr, sizeof hdr, "--- backtrace tid %d\n", (int)gettid());
+    int l = snprintf(hdr, sizeof hdr, "--- backtrace tid %d\n", runtime_tid());
     write(2, hdr, l);
     backtrace_symbols_fd(bt, n, 2);
 }
@@ -128,6 +169,9 @@ static void *wd_thread(void *arg) {
         }
         if (report && (f == lastf || tick % 6 == 0)) {
             LOG("watchdog %ds: frames %d%s", tick * 5, f, f == lastf ? " (no new frames)" : "");
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM)
+            if (getenv("RGDS_WAIT_STATS")) { extern void rgds_wait_report(void); rgds_wait_report(); }
+#endif
             if (tick % 6 == 0) { extern void prof_report(void), cpu_report(void); prof_report(); cpu_report(); }
             for (int i = 0; i < n; i++)
             {
@@ -145,7 +189,11 @@ static void *wd_thread(void *arg) {
             }
         }
 #ifndef __ANDROID__
-        if (tick == 26) {
+        if (tick == 26
+#ifdef RGDS_DMABUF
+            && getenv("RGDS_BACKTRACE")
+#endif
+        ) {
             LOG("io guard 0x1B97ED8 = %d", M8(0x1B97ED8));
             signal(SIGUSR2, wd_bt);
             for (int i = 0; i < n; i++)
@@ -158,12 +206,37 @@ static void *wd_thread(void *arg) {
 }
 
 void rt_watchdog_start(void) {
+#ifdef RGDS_DMABUF
+    sample_imports = getenv("RGDS_IMPORTS") != NULL;
+#endif
     pthread_t th;
     pthread_create(&th, NULL, wd_thread, NULL);
     pthread_detach(th);
 }
 
+#ifdef RGDS_DMABUF
+static void __attribute__((noinline)) call_slow(CPU *c, uint32_t t);
+
+// Keep the common imported call a leaf tail branch. Registration, profiling,
+// tracing and guest table lookup need a much larger register save area.
 void rt_call(CPU *c, uint32_t t) {
+    if (t >= GUEST_THUNK_BASE && t_wd >= 0 && !sample_imports && g_log_level <= 1) {
+        uint32_t i = (t - GUEST_THUNK_BASE) / 4;
+        if (i < __atomic_load_n(&g_nthunks, __ATOMIC_ACQUIRE)) {
+            ShimFn fn = g_thunks[i].fn;
+            if (fn) {
+                wd_update(c, g_thunks[i].name);
+                fn(c);
+                return;
+            }
+        }
+    }
+    call_slow(c,t);
+}
+static void call_slow(CPU *c, uint32_t t) {
+#else
+void rt_call(CPU *c, uint32_t t) {
+#endif
     if (t >= GUEST_THUNK_BASE) {
         uint32_t i = (t - GUEST_THUNK_BASE) / 4;
         if (i < __atomic_load_n(&g_nthunks, __ATOMIC_ACQUIRE)) {

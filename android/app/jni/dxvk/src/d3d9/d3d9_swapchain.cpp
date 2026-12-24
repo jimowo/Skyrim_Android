@@ -4,6 +4,10 @@
 
 #include "d3d9_hud.h"
 
+#ifdef RGDS_DMABUF
+#include "rgds_display.h"
+#endif
+
 namespace dxvk {
 
 #ifndef DXVK_NATIVE
@@ -199,8 +203,10 @@ namespace dxvk {
     m_window = m_presentParams.hDeviceWindow;
 
     UpdatePresentRegion(nullptr, nullptr);
+#ifndef RGDS_DMABUF
     if (!pDevice->GetOptions()->deferSurfaceCreation)
       CreatePresenter();
+#endif
 
     CreateBackBuffers(m_presentParams.BackBufferCount);
     CreateBlitter();
@@ -215,6 +221,9 @@ namespace dxvk {
 
 
   D3D9SwapChainEx::~D3D9SwapChainEx() {
+#ifdef RGDS_DMABUF
+    rgds_detach(this);
+#endif
     DestroyBackBuffers();
 #ifndef DXVK_NATIVE
     ResetWindowProc(m_window);
@@ -255,6 +264,58 @@ namespace dxvk {
           DWORD    dwFlags) {
     D3D9DeviceLock lock = m_parent->LockDevice();
 
+#ifdef RGDS_DMABUF
+    // lockSubmission drains queued submits. The copy follows rendering on
+    // the same queue, with image barriers on both sides of the transfer.
+    static const bool measure = std::getenv("RGDS_TIMING") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    auto begin = Clock::now();
+    m_parent->Flush();
+    m_parent->SynchronizeCsThread();
+    auto flushed = Clock::now();
+    if (!rgds_drain(this)) return D3DERR_DEVICELOST;
+    if (!rgds_async()) m_device->waitForIdle();
+    auto idle = Clock::now();
+    auto image = m_backBuffers[0]->GetCommonTexture()->GetImage();
+    auto& info = image->info();
+    if (!info.extent.width || !info.extent.height || info.sampleCount != VK_SAMPLE_COUNT_1_BIT)
+      return D3DERR_INVALIDCALL;
+    auto queue = m_device->queues().graphics;
+    // Exclude the previous presentation wait so frame generation can't
+    // lock a fast menu or loading screen into a low native frame rate.
+    static thread_local auto previousSubmit = begin;
+    auto renderMs = std::chrono::duration<double, std::milli>(flushed-previousSubmit).count();
+    m_device->lockSubmission();
+    int ok = rgds_frame(this, m_device->adapter()->handle(), m_device->handle(), queue.queueHandle, queue.queueFamily,
+                        image->handle(), info.layout, info.format, info.extent.width, info.extent.height, renderMs);
+    m_device->unlockSubmission();
+    previousSubmit = Clock::now();
+    if (measure) {
+      static auto last = begin;
+      static double host, cs, wait, scan;
+      static unsigned count;
+      static DxvkStatCounters prev;
+      auto end = Clock::now();
+      auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+      host += ms(begin-last);
+      cs += ms(flushed-begin);
+      wait += ms(idle-flushed);
+      scan += ms(end-idle);
+      last = end;
+      count++;
+      if (host+cs+wait+scan >= 5000) {
+        auto stats = m_device->getStatCounters();
+        auto perFrame = [&](DxvkStatCounter c) { return double(stats.getCtr(c)-prev.getCtr(c))/count; };
+        std::fprintf(stderr,"Present %u host=%.1f cs=%.1f wait=%.1f scan=%.1f ms draws=%.0f passes=%.1f submits=%.1f\n",
+          count,host/count,cs/count,wait/count,scan/count,perFrame(DxvkStatCounter::CmdDrawCalls),
+          perFrame(DxvkStatCounter::CmdRenderPassCount),perFrame(DxvkStatCounter::QueueSubmitCount));
+        prev = stats;
+        host=cs=wait=scan=0;
+        count=0;
+      }
+    }
+    return ok ? D3D_OK : D3DERR_DEVICELOST;
+#endif
     uint32_t presentInterval = m_presentParams.PresentationInterval;
 
     // This is not true directly in d3d9 to to timing differences that don't matter for us.
@@ -998,6 +1059,9 @@ namespace dxvk {
 
 
   void D3D9SwapChainEx::DestroyBackBuffers() {
+#ifdef RGDS_DMABUF
+    rgds_drain(this);
+#endif
     for (auto& backBuffer : m_backBuffers)
       backBuffer->ClearContainer();
 

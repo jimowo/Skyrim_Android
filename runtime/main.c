@@ -189,6 +189,7 @@ static int bink_test(CPU *c, const char *movie, const char *outdir) {
             char path[1024];
             snprintf(path, sizeof path, "%s/frame%03u.ppm", outdir, f);
             FILE *o = fopen(path, "wb");
+            if (!o) rt_fatal("cannot write %s: %s", path, strerror(errno));
             fprintf(o, "P6 %u %u 255\n", w, h);
             for (uint32_t i = 0; i < w * h; i++) {
                 uint8_t *px = MEM + buf + 4 * i;
@@ -434,12 +435,43 @@ int main(int argc, char **argv) {
     if (MEM == MAP_FAILED) rt_fatal("cannot reserve guest address space");
     /* keep the null page inaccessible to catch null derefs */
     mprotect(MEM, 0x10000, PROT_NONE);
+#if defined(RGDS_DMABUF) && defined(GAME_SKYRIM) && defined(MADV_HUGEPAGE)
+    /* Independently test the heap and the first two large Skyrim VA arenas.
+       No prefaulting or change to system-wide THP policy. */
+    const char *heap_thp = getenv("RGDS_HEAP_THP");
+    if (heap_thp && !strcmp(heap_thp, "1")) {
+        int result = madvise(MEM + GUEST_HEAP_BASE,
+                             GUEST_HEAP_END - GUEST_HEAP_BASE, MADV_HUGEPAGE);
+        LOG("RGDS heap THP advice %s", result == 0 ? "accepted" : "failed");
+    }
+    const char *va_thp = getenv("RGDS_VA_THP");
+    if (va_thp && !strcmp(va_thp, "1")) {
+        int result = madvise(MEM + GUEST_VA_BASE, 512u << 20, MADV_HUGEPAGE);
+        LOG("RGDS VA THP advice %s", result == 0 ? "accepted" : "failed");
+    }
+#endif
     rt_init_shims();
     { extern void rt_watchdog_start(void); rt_watchdog_start(); }
     /* dxvk writes its pipeline state cache to the working directory; keep the game folder clean */
     if (!getenv("DXVK_STATE_CACHE_PATH")) setenv("DXVK_STATE_CACHE_PATH", g_save_dir, 1);
     /* 0.2.6: no compile status HUD (as in 0.1.5); DXVK_HUD=portstatus enables it. */
     check_game_dir();
+#ifdef RGDS_BINK_TEST
+    if (argc != 6 || strcmp(argv[3], "--bink-test"))
+        rt_fatal("usage: bink_test GAME SAVE --bink-test VIDEO OUTPUT");
+    CPU *test_cpu = rt_new_cpu();
+    rt_thread_init(test_cpu);
+    const char *libs[] = {DLL_D3DX9, "X3DAudio1_7.dll"};
+    const uint32_t bases[] = {0x08000000u, 0x0A000000u};
+    for (int i=0;i<2;i++) {
+        uint32_t entry=load_pe(libs[i],bases[i],libs[i]);
+        uint32_t args[]={bases[i],1,0};
+        if(entry && !rt_invoke(test_cpu,entry,3,args)) rt_fatal("DllMain failed: %s",libs[i]);
+    }
+    extern void rgds_check_libraries(CPU *);
+    rgds_check_libraries(test_cpu);
+    return bink_test(test_cpu,argv[4],argv[5]);
+#else
 #ifdef GAME_MARVEL
     { extern void port_restore_defaults(void); port_restore_defaults(); }
 #endif
@@ -480,4 +512,5 @@ int main(int argc, char **argv) {
     rt_call(c, g_entry);
     LOG("entry returned eax=%u", c->r[0]);
     return (int)c->r[0];
+#endif
 }

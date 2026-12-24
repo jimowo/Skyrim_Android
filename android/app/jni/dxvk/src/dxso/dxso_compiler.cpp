@@ -419,7 +419,10 @@ namespace dxvk {
 
 
   void DxsoCompiler::emitVsInit() {
+    // The G52 driver on RG DS reports shaderClipDistance = VK_FALSE.
+#ifndef RGDS_DMABUF
     m_module.enableCapability(spv::CapabilityClipDistance);
+#endif
 
     // Only VS needs this, because PS has
     // non-indexable specialized output regs
@@ -2786,6 +2789,9 @@ void DxsoCompiler::emitControlFlowGenericLoop(
       }
 
       uint32_t fetch4 = 0;
+#ifndef RGDS_DMABUF
+      // Mali g29p1 crashes compiling the optional gather path even when
+      // Fetch4 is inactive. Skyrim uses ordinary texture sampling here.
       if (m_programInfo.type() == DxsoProgramType::PixelShader && samplerType != SamplerTypeTexture3D) {
         fetch4 = m_module.opBitFieldUExtract(
           m_module.defIntType(32, 0), m_ps.fetch4Spec,
@@ -2798,6 +2804,7 @@ void DxsoCompiler::emitControlFlowGenericLoop(
         std::array<uint32_t, 4> indices = { fetch4, fetch4, fetch4, fetch4 };
         fetch4 = m_module.opCompositeConstruct(bvec4_t, indices.size(), indices.data());
       }
+#endif
 
       result.id = this->emitSample(
         projDivider != 0,
@@ -3755,7 +3762,9 @@ void DxsoCompiler::emitControlFlowGenericLoop(
       m_vs.functionId, 0, nullptr);
     this->emitLinkerOutputSetup();
 
+#ifndef RGDS_DMABUF
     this->emitVsClipping();
+#endif
 
     this->emitFunctionEnd();
   }

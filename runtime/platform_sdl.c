@@ -12,11 +12,21 @@ static int g_frames;
 static void load_key_script(void);
 
 void platform_init(void) {
+#ifdef RGDS_DMABUF
+    extern int rgds_open(void);
+    if (!rgds_open()) rt_fatal("RG DS display unavailable");
+    SDL_setenv("SDL_VIDEODRIVER","dummy",1);
+#endif
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0)
         rt_fatal("SDL_Init: %s", SDL_GetError());
+#ifdef RGDS_DMABUF
+    int w = 640, h = 480;
+    Uint32 flags = SDL_WINDOW_HIDDEN;
+#else
     int w = 1280, h = 720;
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN;
+#endif
     if (getenv("LB_WINDOW")) sscanf(getenv("LB_WINDOW"), "%dx%d", &w, &h);  /* desktop testing */
 #ifdef __ANDROID__
     flags |= SDL_WINDOW_FULLSCREEN;

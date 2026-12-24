@@ -2572,6 +2572,10 @@ namespace dxvk {
     }
 
     D3D9CommonBuffer* dst  = static_cast<D3D9VertexBuffer*>(pDestBuffer)->GetCommonBuffer();
+#ifdef RGDS_DMABUF
+    if (dst->UploadMap() && dst->GetLockCount()) return D3DERR_INVALIDCALL;
+    dst->RestoreUploadMap();
+#endif
     D3D9VertexDecl*   decl = static_cast<D3D9VertexDecl*>  (pVertexDecl);
 
     PrepareDraw(D3DPT_FORCE_DWORD);
@@ -4552,6 +4556,18 @@ namespace dxvk {
 
     DxvkBufferSliceHandle physSlice;
 
+#ifdef RGDS_DMABUF
+    // A second full write after an upload identifies a reused managed
+    // buffer. Do not wait for a GPU read before switching to cached writes.
+    static const bool earlyCache = std::getenv("RGDS_EARLY_CACHE") != nullptr;
+    if (earlyCache && !pResource->DoesStagingBufferUploads()
+        && IsPoolManaged(desc.Pool) && desc.Size <= 256u * 1024u
+        && !offset && size == desc.Size && !(Flags & D3DLOCK_READONLY)
+        && !pResource->GPUReadingRange().IsDegenerate()
+        && !pResource->WasWrittenByGPU() && !pResource->GetLockCount())
+      pResource->EnableStagingBufferUploads();
+#endif
+
     if (Flags & D3DLOCK_DISCARD) {
       // Allocate a new backing slice for the buffer and set
       // it as the 'new' mapped slice. This assumes that the
@@ -4599,6 +4615,12 @@ namespace dxvk {
       }
     }
 
+#ifdef RGDS_DMABUF
+    if (pResource->DoesStagingBufferUploads()) {
+      pResource->CacheUploadMap();
+      if (pResource->UploadMap()) physSlice.mapPtr = pResource->UploadMap();
+    }
+#endif
     uint8_t* data = reinterpret_cast<uint8_t*>(physSlice.mapPtr);
     // The offset/size is not clamped to or affected by the desc size.
     data += OffsetToLock;
@@ -4626,8 +4648,30 @@ namespace dxvk {
 
     D3D9Range& range = pResource->DirtyRange();
 
+#ifdef RGDS_DMABUF
+    // Only replace complete contents. The staging map remains authoritative
+    // for later locks. Retire old draw slices on the command stream timeline.
+    if (pResource->UploadMap() && !pResource->WasWrittenByGPU()
+        && !pResource->GetLockCount() && !range.min && range.max == pResource->Desc()->Size
+        && (dstBuffer.buffer()->memFlags() & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+      auto slice = dstBuffer.buffer()->allocSlice();
+      std::memcpy(slice.mapPtr, pResource->UploadMap(), range.max);
+      EmitCs([buffer = dstBuffer.buffer(), slice](DxvkContext* ctx) {
+        ctx->invalidateBuffer(buffer, slice);
+      });
+      static thread_local unsigned count;
+      if (!(count++ & 1023) && std::getenv("RGDS_TIMING"))
+        std::fprintf(stderr, "RGDS renamed uploads=%u size=%u\n", count, unsigned(range.max));
+      range.Clear();
+      return D3D_OK;
+    }
+#endif
+
     DxvkBufferSlice copySrcSlice;
     if (pResource->DoesStagingBufferUploads()) {
+#ifdef RGDS_DMABUF
+      if (pResource->UploadMap()) srcSlice.mapPtr = pResource->UploadMap();
+#endif
       D3D9BufferSlice slice = AllocTempBuffer<false>(range.max - range.min);
       copySrcSlice = slice.slice;
       void* srcData = reinterpret_cast<uint8_t*>(srcSlice.mapPtr) + range.min;
@@ -6377,6 +6421,19 @@ namespace dxvk {
         ? m_consts[ProgramType].meta.maxConstIndexF
         : m_consts[ProgramType].meta.maxConstIndexI;
 
+#ifdef RGDS_DMABUF
+      // Avoid a new UBO slice for identical updates. Preserve state-block
+      // recording above and DXVK's NaN conversion path below.
+      if constexpr (ConstantType == D3D9ConstantType::Float) {
+        if (!m_d3d9Options.d3d9FloatEmulation && !m_consts[ProgramType].dirty
+            && StartRegister < maxCount) {
+          const Vector4* values = ProgramType == DxsoProgramTypes::VertexShader
+            ? m_state.vsConsts.fConsts : m_state.psConsts.fConsts;
+          if (!std::memcmp(values + StartRegister, pConstantData, Count * sizeof(Vector4)))
+            return D3D_OK;
+        }
+      }
+#endif
       m_consts[ProgramType].dirty |= StartRegister < maxCount;
     }
 
